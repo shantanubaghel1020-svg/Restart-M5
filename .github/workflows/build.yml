@@ -1,0 +1,379 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Create project
+        run: |
+          J=app/src/main/java/com/focus/blocker
+          mkdir -p $J app/src/main/res/xml app/src/main/res/values
+
+          cat > app/src/main/res/values/styles.xml <<'EOF'
+          <resources>
+            <style name="Gold" parent="@android:style/Theme.Material.NoActionBar">
+              <item name="android:colorAccent">#D4AF37</item>
+              <item name="android:statusBarColor">#0A0A0C</item>
+              <item name="android:navigationBarColor">#0A0A0C</item>
+              <item name="android:windowBackground">#0A0A0C</item>
+            </style>
+          </resources>
+          EOF
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.focus.blocker'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.focus.blocker'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 2
+                  versionName '2.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries><intent>
+              <action android:name="android.intent.action.MAIN" />
+              <category android:name="android.intent.category.LAUNCHER" />
+            </intent></queries>
+            <application android:label="restartM5" android:theme="@style/Gold">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+              <service android:name=".BlockService" android:exported="true" android:label="restartM5"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/service" />
+              </service>
+              <service android:name=".MuteService" android:exported="true" android:label="restartM5"
+                  android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/service.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true" />
+          EOF
+
+          cat > $J/BlockService.java <<'EOF'
+          package com.focus.blocker;
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.SharedPreferences;
+          import android.view.accessibility.*;
+          import java.util.HashSet;
+
+          public class BlockService extends AccessibilityService {
+              @Override public void onAccessibilityEvent(AccessibilityEvent e) {
+                  SharedPreferences p = getSharedPreferences("focus", MODE_PRIVATE);
+                  if (System.currentTimeMillis() >= p.getLong("end", 0)) return;
+                  AccessibilityNodeInfo root = getRootInActiveWindow();
+                  if (root == null || root.getPackageName() == null) return;
+                  String pkg = root.getPackageName().toString();
+                  boolean removing = (pkg.contains("settings") || pkg.contains("packageinstaller")
+                          || pkg.contains("safecenter") || pkg.contains("securitycenter"))
+                      && !root.findAccessibilityNodeInfosByText("restartM5").isEmpty();
+                  if (removing || p.getStringSet("apps", new HashSet<>()).contains(pkg))
+                      performGlobalAction(GLOBAL_ACTION_HOME);
+              }
+              @Override public void onInterrupt() {}
+          }
+          EOF
+
+          cat > $J/MuteService.java <<'EOF'
+          package com.focus.blocker;
+          import android.content.SharedPreferences;
+          import android.service.notification.*;
+          import java.util.HashSet;
+
+          public class MuteService extends NotificationListenerService {
+              @Override public void onNotificationPosted(StatusBarNotification n) {
+                  SharedPreferences p = getSharedPreferences("focus", MODE_PRIVATE);
+                  if (System.currentTimeMillis() < p.getLong("end", 0)
+                          && p.getStringSet("mute", new HashSet<>()).contains(n.getPackageName()))
+                      cancelNotification(n.getKey());
+              }
+          }
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package com.focus.blocker;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.text.*;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              SharedPreferences p;
+              LinearLayout root, taskBox, appBox;
+              TextView clock;
+              EditText hours, minutes, task, search;
+              List<View> locked = new ArrayList<>();
+              List<String> tasks = new ArrayList<>();
+              Handler h = new Handler(Looper.getMainLooper());
+              Runnable tick = new Runnable() {
+                  public void run() { refresh(); h.postDelayed(this, 1000); }
+              };
+
+              boolean active() { return System.currentTimeMillis() < p.getLong("end", 0); }
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  p = getSharedPreferences("focus", MODE_PRIVATE);
+                  root = box();
+                  root.setPadding(36, 36, 36, 36);
+                  clock = text(root, "", 44);
+                  clock.setGravity(Gravity.CENTER);
+
+                  button(root, "Allow app blocking", v -> open(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                  button(root, "Allow notification blocking", v -> open(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+
+                  text(root, "Timer (hours and minutes)", 18);
+                  LinearLayout row = new LinearLayout(this);
+                  hours = input(row, "hours");
+                  hours.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  hours.setText("0");
+                  hours.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                  Button less = button(row, "-5", v -> step(-5));
+                  minutes = input(row, "minutes");
+                  minutes.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  minutes.setText("25");
+                  minutes.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1));
+                  Button more = button(row, "+5", v -> step(5));
+                  root.addView(row);
+                  Button start = button(root, "START FOCUS", v -> start());
+
+                  text(root, "Today's tasks (hold to delete)", 18);
+                  task = input(root, "New task");
+                  Button add = button(root, "Add task", v -> {
+                      String t = task.getText().toString().trim().replace("\n", " ");
+                      if (t.isEmpty() || active()) return;
+                      tasks.add("0|" + t);
+                      task.setText("");
+                      save();
+                      drawTasks();
+                  });
+                  taskBox = box();
+                  root.addView(taskBox);
+                  locked.addAll(Arrays.asList(hours, less, more, minutes, start, task, add));
+
+                  text(root, "Apps", 18);
+                  search = input(root, "Search apps");
+                  appBox = box();
+                  root.addView(appBox);
+                  loadApps();
+                  search.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int c, int d) {}
+                      public void afterTextChanged(Editable s) {}
+                      public void onTextChanged(CharSequence s, int a, int c, int d) {
+                          String q = s.toString().toLowerCase();
+                          for (int i = 0; i < appBox.getChildCount(); i++) {
+                              View v = appBox.getChildAt(i);
+                              v.setVisibility(((String) v.getTag()).contains(q) ? View.VISIBLE : View.GONE);
+                          }
+                      }
+                  });
+
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setBackgroundColor(Color.rgb(10, 10, 12));
+                  scroll.setFitsSystemWindows(true);
+                  scroll.addView(root);
+                  setContentView(scroll);
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  String today = java.time.LocalDate.now().toString();
+                  tasks.clear();
+                  for (String t : p.getString("tasks", "").split("\n"))
+                      if (!t.isEmpty()) tasks.add(t);
+                  if (!active() && !today.equals(p.getString("day", ""))) {
+                      for (int i = 0; i < tasks.size(); i++) tasks.set(i, "0" + tasks.get(i).substring(1));
+                      p.edit().putString("day", today).apply();
+                      save();
+                  }
+                  drawTasks();
+                  tick.run();
+              }
+
+              @Override protected void onPause() { super.onPause(); h.removeCallbacks(tick); }
+
+              void refresh() {
+                  long s = Math.max(0, (p.getLong("end", 0) - System.currentTimeMillis() + 999) / 1000);
+                  clock.setText(s > 0 ? String.format("%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : "Ready");
+                  for (View v : locked) v.setEnabled(s == 0);
+              }
+
+              void start() {
+                  int m;
+                  try {
+                      String hs = hours.getText().toString(), ms = minutes.getText().toString();
+                      m = (hs.isEmpty() ? 0 : Integer.parseInt(hs) * 60) + (ms.isEmpty() ? 0 : Integer.parseInt(ms));
+                  }
+                  catch (NumberFormatException e) { m = 0; }
+                  if (m < 1 || m > 480) {
+                      Toast.makeText(this, "Set 1 minute to 8 hours", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  if (!tasks.isEmpty() && tasks.stream().allMatch(t -> t.startsWith("1"))) {
+                      tasks.replaceAll(t -> "0" + t.substring(1));
+                      save();
+                      drawTasks();
+                  }
+                  p.edit().putLong("end", System.currentTimeMillis() + m * 60000L).apply();
+                  refresh();
+              }
+
+              void drawTasks() {
+                  taskBox.removeAllViews();
+                  for (int i = 0; i < tasks.size(); i++) {
+                      final int n = i;
+                      CheckBox c = new CheckBox(this);
+                      c.setText(tasks.get(i).substring(2));
+                      c.setChecked(tasks.get(i).startsWith("1"));
+                      c.setOnCheckedChangeListener((v, on) -> {
+                          tasks.set(n, (on ? "1" : "0") + tasks.get(n).substring(1));
+                          save();
+                          if (tasks.stream().allMatch(t -> t.startsWith("1"))) p.edit().putLong("end", 0).apply();
+                          refresh();
+                      });
+                      c.setOnLongClickListener(v -> {
+                          if (!active()) { tasks.remove(n); save(); drawTasks(); }
+                          return true;
+                      });
+                      taskBox.addView(c);
+                  }
+              }
+
+              void loadApps() {
+                  Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  List<ResolveInfo> apps = getPackageManager().queryIntentActivities(q, 0);
+                  apps.sort(new ResolveInfo.DisplayNameComparator(getPackageManager()));
+                  for (ResolveInfo r : apps) {
+                      String pkg = r.activityInfo.packageName;
+                      if (pkg.equals(getPackageName()) || pkg.equals("com.android.settings") || pkg.contains("dialer")) continue;
+                      String name = r.loadLabel(getPackageManager()).toString();
+                      LinearLayout card = box();
+                      card.setTag(name.toLowerCase());
+                      card.setPadding(20, 12, 20, 12);
+                      GradientDrawable bg = round(Color.rgb(24, 22, 20));
+                      bg.setStroke(2, Color.rgb(110, 90, 35));
+                      card.setBackground(bg);
+                      text(card, name, 17);
+                      LinearLayout row = new LinearLayout(this);
+                      toggle(row, "Block app", "apps", pkg);
+                      toggle(row, "Block notifications", "mute", pkg);
+                      card.addView(row);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                      lp.setMargins(0, 8, 0, 8);
+                      appBox.addView(card, lp);
+                  }
+              }
+
+              void toggle(LinearLayout row, String label, String key, String pkg) {
+                  CheckBox c = new CheckBox(this);
+                  c.setText(label);
+                  c.setChecked(p.getStringSet(key, new HashSet<>()).contains(pkg));
+                  c.setOnCheckedChangeListener((v, on) -> {
+                      Set<String> set = new HashSet<>(p.getStringSet(key, new HashSet<>()));
+                      if (on) set.add(pkg); else set.remove(pkg);
+                      p.edit().putStringSet(key, set).apply();
+                  });
+                  row.addView(c);
+                  locked.add(c);
+              }
+
+              void save() { p.edit().putString("tasks", String.join("\n", tasks)).apply(); }
+              void open(String a) { startActivity(new Intent(a)); }
+              void step(int d) {
+                  int m;
+                  try { m = Integer.parseInt(minutes.getText().toString()); }
+                  catch (NumberFormatException e) { m = 0; }
+                  minutes.setText(String.valueOf(Math.min(480, Math.max(0, m + d))));
+              }
+              LinearLayout box() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+              GradientDrawable round(int color) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(28);
+                  return g;
+              }
+              TextView text(ViewGroup to, String s, int size) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(size);
+                  t.setTextColor(Color.rgb(232, 198, 100));
+                  t.setTypeface(android.graphics.Typeface.create("serif", android.graphics.Typeface.BOLD));
+                  t.setPadding(0, 20, 0, 10);
+                  to.addView(t);
+                  return t;
+              }
+              EditText input(ViewGroup to, String hint) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setSingleLine();
+                  to.addView(e);
+                  return e;
+              }
+              Button button(ViewGroup to, String s, View.OnClickListener l) {
+                  Button x = new Button(this);
+                  x.setText(s);
+                  GradientDrawable gold = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                      new int[]{Color.rgb(184, 142, 40), Color.rgb(244, 214, 120), Color.rgb(184, 142, 40)});
+                  gold.setCornerRadius(60);
+                  x.setBackground(gold);
+                  x.setTextColor(Color.BLACK);
+                  x.setOnClickListener(l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                      to == root ? -1 : -2, -2);
+                  lp.setMargins(0, 8, 0, 8);
+                  to.addView(x, lp);
+                  return x;
+              }
+          }
+          EOF
+          if [ -f icon.png ]; then
+            mkdir -p app/src/main/res/drawable
+            cp icon.png app/src/main/res/drawable/icon.png
+            sed -i 's|<application |<application android:icon="@drawable/icon" |' app/src/main/AndroidManifest.xml
+          fi
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: restartM5
+          path: app/build/outputs/apk/debug/app-debug.apk
+          
